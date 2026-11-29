@@ -9,7 +9,7 @@ project you had open.
 
 > **Status:** The macro has passed automated tests on Linux with a simulated
 > FreeCAD. Flatpak restore and restart, and the save/reopen flow, have been
-> tested by a user. On Windows, restore with automatic restart and reopening of
+> tested by a user. FreeCAD 26.3 RC3 also tested. On Windows, restore with automatic restart and reopening of
 > the open project has been tested by a user (v2.0.2). macOS has **not** been
 > tested on a real system. Before your first restore, make a manual backup.
 
