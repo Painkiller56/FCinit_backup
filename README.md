@@ -13,6 +13,9 @@ project you had open.
 > the open project has been tested by a user (v2.0.2). macOS has **not** been
 > tested on a real system. Before your first restore, make a manual backup.
 
+2.02
+FreeCAD 26.3 tested ok.
+According to comments, I instructed the AI ​​to remove PySide2 and use pathlib.
 ---
 
 ## 1. Installation
