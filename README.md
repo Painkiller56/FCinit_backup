@@ -18,7 +18,7 @@ FreeCAD 26.3 tested ok.
 According to comments, I instructed the AI ​​to remove PySide2 and use pathlib.
 
 2.1.1
-DEL key no works to delete backup files.
+DEL key now works to delete backup files.
 ---
 
 ## 1. Installation
