@@ -1,6 +1,6 @@
 # FCinit – FreeCAD Settings Backup & Restore
 
-**Macro:** `FCinit_backup.FCMacro` · **Version:** 2.0.2
+**Macro:** `FCinit_backup.FCMacro` · **Version:** 2.1.1
 
 FCinit is a single-file FreeCAD macro that backs up and restores your FreeCAD
 settings, add-ons and macros as timestamped zip files. It can restore everything
