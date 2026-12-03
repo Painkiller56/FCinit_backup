@@ -24,16 +24,22 @@ Features
 * v2.0: automatic pre-restore backup, version/platform compatibility warning,
   backup descriptions + info tooltips, partial restore, restore from any zip,
   cache folders skipped, progress bar, F2 = rename, remembered window geometry.
+* v2.1: PySide2 removed (PySide6 first, FreeCAD's PySide shim as fallback);
+  all path handling rewritten with pathlib (no os.path, no os.walk).
+* v2.1.1: Delete and F2 now work when a backup is selected in the list. The
+  keys are handled by the list widget itself plus a dialog-wide QShortcut,
+  instead of an event filter that FreeCAD's main window could swallow.
 
-Dependencies: Python stdlib + PySide2 (fallback PySide6) + FreeCAD API.
+Dependencies: Python stdlib + PySide6 (fallback: FreeCAD's PySide shim)
+              + FreeCAD API.
 
 Macro settings are stored in:
-    os.path.join(FreeCAD.getUserConfigDir(), "FCinit_config.json")
+    Path(FreeCAD.getUserConfigDir()) / "FCinit_config.json"
 """
 
 __Title__ = "FCinit - Settings Backup & Restore"
 __Author__ = "FCinit"
-__Version__ = "2.0.2"
+__Version__ = "2.1.1"
 __License__ = "MIT"
 
 import os
@@ -46,6 +52,7 @@ import zipfile
 import datetime
 import traceback
 import subprocess
+from pathlib import Path, PureWindowsPath
 
 import FreeCAD
 
@@ -54,18 +61,38 @@ try:
 except ImportError:  # pragma: no cover - console mode
     FreeCADGui = None
 
-# --- Qt bindings: PySide2 first, then PySide6, then FreeCAD's PySide shim ----
+# --- Qt bindings: PySide6 first, then FreeCAD's own PySide shim -------------
 try:
-    from PySide2 import QtCore, QtGui, QtWidgets
+    from PySide6 import QtCore, QtGui, QtWidgets
 except ImportError:
+    from PySide import QtCore, QtGui  # FreeCAD compatibility wrapper
     try:
-        from PySide6 import QtCore, QtGui, QtWidgets
+        from PySide import QtWidgets
     except ImportError:
-        from PySide import QtCore, QtGui  # FreeCAD compatibility wrapper
-        try:
-            from PySide import QtWidgets
-        except ImportError:
-            QtWidgets = QtGui
+        QtWidgets = QtGui
+
+
+# --- Qt constants that work with both PySide6 and the PySide shim -----------
+
+def _key_press_type():
+    enum = getattr(QtCore.QEvent, "Type", None)
+    if enum is not None and hasattr(enum, "KeyPress"):
+        return enum.KeyPress
+    return QtCore.QEvent.KeyPress
+
+
+KEY_PRESS = _key_press_type()
+
+
+def make_shortcut(key, parent, handler):
+    """QShortcut that works on Qt5 (QtWidgets) and Qt6 (QtGui)."""
+    cls = getattr(QtGui, "QShortcut", None) or getattr(QtWidgets, "QShortcut", None)
+    shortcut = cls(QtGui.QKeySequence(key), parent)
+    ctx = getattr(getattr(QtCore.Qt, "ShortcutContext", None),
+                  "WidgetWithChildrenShortcut", None)
+    shortcut.setContext(ctx if ctx is not None else QtCore.Qt.WidgetWithChildrenShortcut)
+    shortcut.activated.connect(handler)
+    return shortcut
 
 
 # =============================================================================
@@ -75,6 +102,7 @@ except ImportError:
 APP_NAME = "FCinit"
 CONFIG_FILE_NAME = "FCinit_config.json"
 REOPEN_FILE_NAME = "FCinit_reopen.json"
+REOPEN_HOOK_NAME = "FCinit_reopen_once"
 BACKUP_PREFIX = "FCinit_backup_"
 BACKUP_PATTERN = re.compile(r"^FCinit_backup_(\d{8})_(\d{6})\.zip$")
 INVALID_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -110,17 +138,15 @@ FLATPAK_DEFAULT_ID = "org.freecad.FreeCAD"   # Flathub id (formerly org.freecadw
 # =============================================================================
 
 def qt_exec_menu(menu, global_pos):
-    """QMenu.exec_(pos) / exec(pos) depending on the Qt binding."""
-    if hasattr(menu, "exec_"):
-        return menu.exec_(global_pos)
-    return menu.exec(global_pos)
+    """QMenu.exec(pos) / exec_(pos) depending on the Qt binding."""
+    runner = getattr(menu, "exec", None) or getattr(menu, "exec_")
+    return runner(global_pos)
 
 
 def qt_exec(obj):
-    """Run exec_() / exec() depending on the Qt binding."""
-    if hasattr(obj, "exec_"):
-        return obj.exec_()
-    return obj.exec()
+    """Run exec() / exec_() depending on the Qt binding."""
+    runner = getattr(obj, "exec", None) or getattr(obj, "exec_")
+    return runner()
 
 
 def console_msg(text):
@@ -132,14 +158,22 @@ def console_msg(text):
 
 
 def norm(path):
-    """Absolute, normalised, symlink-resolved path."""
-    return os.path.normcase(os.path.realpath(os.path.abspath(os.path.expanduser(path))))
+    """Absolute, normalised, symlink-resolved Path."""
+    return Path(path).expanduser().resolve()
+
+
+def _cmp_key(path):
+    """String used for path comparison (case-insensitive on Windows)."""
+    text = str(path)
+    return text.lower() if os.name == "nt" else text
 
 
 def is_inside(path, parent):
     """True if *path* is *parent* or located inside it."""
-    p, par = norm(path), norm(parent)
-    return p == par or p.startswith(par.rstrip(os.sep) + os.sep)
+    p, par = _cmp_key(norm(path)), _cmp_key(norm(parent))
+    if p == par:
+        return True
+    return p.startswith(par.rstrip("/\\") + os.sep)
 
 
 def human_size(num):
@@ -163,6 +197,37 @@ def get_main_window():
         return None
 
 
+def walk_tree(root, prune=None, on_error=None):
+    """
+    pathlib-based replacement for os.walk().
+
+    Yields (dirpath, subdirs, files) with Path objects. *prune(candidate)*
+    returns True for directories that must not be descended into.
+    Symbolic links to directories are not followed (same as os.walk).
+    """
+    stack = [Path(root)]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name.lower())
+        except OSError as exc:
+            if on_error is not None:
+                on_error(exc)
+            continue
+        dirs, files = [], []
+        for entry in entries:
+            try:
+                if entry.is_dir():
+                    if not entry.is_symlink() and not (prune and prune(entry)):
+                        dirs.append(entry)
+                elif entry.is_file():
+                    files.append(entry)
+            except OSError:
+                continue
+        stack.extend(reversed(dirs))
+        yield current, dirs, files
+
+
 # =============================================================================
 # Environment detection
 # =============================================================================
@@ -171,12 +236,12 @@ class Environment(object):
     """Detects platform, install type and the FreeCAD config/data dirs."""
 
     def __init__(self):
-        self.home = os.path.expanduser("~")
+        self.home = Path.home()
         self.platform = sys.platform
         self.os_name = "Unknown"
         self.install_type = "native"
-        self.config_dir = ""
-        self.data_dir = ""
+        self.config_dir = Path()
+        self.data_dir = Path()
         self.flatpak_id = None
         self._detect()
 
@@ -188,7 +253,7 @@ class Environment(object):
             env = os.environ
             if env.get("APPIMAGE"):
                 self.install_type = "AppImage"
-            elif env.get("FLATPAK_ID") or os.path.exists("/.flatpak-info"):
+            elif env.get("FLATPAK_ID") or Path("/.flatpak-info").exists():
                 self.install_type = "Flatpak"
                 self.flatpak_id = env.get("FLATPAK_ID") or self._flatpak_info_id() or FLATPAK_DEFAULT_ID
             elif env.get("SNAP"):
@@ -197,40 +262,40 @@ class Environment(object):
                 self.install_type = "native"
 
             if self.install_type == "Flatpak":
-                base = os.path.join(home, ".var", "app", self.flatpak_id)
-                self.config_dir = os.path.join(base, "config", "FreeCAD")
-                self.data_dir = os.path.join(base, "data", "FreeCAD")
+                base = home / ".var" / "app" / self.flatpak_id
+                self.config_dir = base / "config" / "FreeCAD"
+                self.data_dir = base / "data" / "FreeCAD"
             elif self.install_type == "Snap":
                 # Inside the snap, HOME is usually already ~/snap/freecad/<rev>.
                 # Use SNAP_USER_DATA's parent "current" link when possible.
-                real_home = os.environ.get("SNAP_REAL_HOME") or home
-                base = os.path.join(real_home, "snap", "freecad", "current")
-                self.config_dir = os.path.join(base, ".config", "FreeCAD")
-                self.data_dir = os.path.join(base, ".local", "share", "FreeCAD")
+                real_home = Path(os.environ.get("SNAP_REAL_HOME") or home)
+                base = real_home / "snap" / "freecad" / "current"
+                self.config_dir = base / ".config" / "FreeCAD"
+                self.data_dir = base / ".local" / "share" / "FreeCAD"
             else:  # AppImage / native
-                xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
-                xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
-                self.config_dir = os.path.join(xdg_cfg, "FreeCAD")
-                self.data_dir = os.path.join(xdg_data, "FreeCAD")
+                xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+                xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share"))
+                self.config_dir = xdg_cfg / "FreeCAD"
+                self.data_dir = xdg_data / "FreeCAD"
 
         elif self.platform.startswith("win"):
             self.os_name = "Windows"
             self.install_type = "Windows"
-            appdata = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
-            local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
-            self.config_dir = os.path.join(appdata, "FreeCAD")
-            self.data_dir = os.path.join(local, "FreeCAD")
+            appdata = Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
+            local = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+            self.config_dir = appdata / "FreeCAD"
+            self.data_dir = local / "FreeCAD"
 
         elif self.platform == "darwin":
             self.os_name = "macOS"
             self.install_type = "macOS"
-            self.config_dir = os.path.join(home, "Library", "Preferences", "FreeCAD")
-            self.data_dir = os.path.join(home, "Library", "Application Support", "FreeCAD")
+            self.config_dir = home / "Library" / "Preferences" / "FreeCAD"
+            self.data_dir = home / "Library" / "Application Support" / "FreeCAD"
 
         else:
             self.os_name = self.platform
-            self.config_dir = os.path.join(home, ".config", "FreeCAD")
-            self.data_dir = os.path.join(home, ".local", "share", "FreeCAD")
+            self.config_dir = home / ".config" / "FreeCAD"
+            self.data_dir = home / ".local" / "share" / "FreeCAD"
 
         # If the table-based guess does not exist but FreeCAD knows better,
         # trust FreeCAD's runtime value (covers custom/portable setups).
@@ -241,10 +306,9 @@ class Environment(object):
     def _flatpak_info_value(key):
         """Read 'key=' from /.flatpak-info inside the sandbox."""
         try:
-            with open("/.flatpak-info", encoding="utf-8") as fh:
-                for line in fh:
-                    if line.startswith(key + "="):
-                        return line.split("=", 1)[1].strip() or None
+            for line in Path("/.flatpak-info").read_text(encoding="utf-8").splitlines():
+                if line.startswith(key + "="):
+                    return line.split("=", 1)[1].strip() or None
         except OSError:
             pass
         return None
@@ -260,13 +324,14 @@ class Environment(object):
 
     @staticmethod
     def _prefer_runtime(guess, api_name):
-        if os.path.isdir(guess):
+        if guess.is_dir():
             return guess
         try:
             runtime = getattr(FreeCAD, api_name)()
-            runtime = runtime.rstrip("/\\") if runtime else ""
-            if runtime and os.path.isdir(runtime):
-                return runtime
+            if runtime:
+                candidate = Path(runtime)
+                if candidate.is_dir():
+                    return candidate
         except Exception:
             pass
         return guess
@@ -314,45 +379,41 @@ class MacroConfig(object):
             base = FreeCAD.getUserConfigDir()
         except Exception:
             base = ""
-        if not base:
-            base = os.path.join(os.path.expanduser("~"), ".config", "FreeCAD")
-        return os.path.join(base, CONFIG_FILE_NAME)
+        root = Path(base) if base else Path.home() / ".config" / "FreeCAD"
+        return root / CONFIG_FILE_NAME
 
     @staticmethod
     def default_backup_dir():
-        return os.path.join(os.path.expanduser("~"), "FCinit")
+        return Path.home() / "FCinit"
 
     def exists(self):
-        return os.path.isfile(self.path)
+        return self.path.is_file()
 
     def load(self):
         """Return True if a valid config was loaded."""
         try:
-            with open(self.path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
+            data = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("backup_dir"):
                 self.data = data
                 return True
-        except (IOError, OSError, ValueError):
+        except (OSError, ValueError):
             pass
         return False
 
     def save(self):
-        folder = os.path.dirname(self.path)
-        if folder and not os.path.isdir(folder):
-            os.makedirs(folder)
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(self.data, fh, indent=2)
-        os.replace(tmp, self.path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
+        tmp.replace(self.path)
 
     @property
     def backup_dir(self):
-        return self.data.get("backup_dir") or self.default_backup_dir()
+        value = self.data.get("backup_dir")
+        return Path(value).expanduser() if value else self.default_backup_dir()
 
     @backup_dir.setter
     def backup_dir(self, value):
-        self.data["backup_dir"] = value
+        self.data["backup_dir"] = str(value)
 
     @property
     def geometry(self):
@@ -379,39 +440,39 @@ class MacroConfig(object):
 
 def ensure_writable_dir(path):
     """Create *path* if needed and verify it is writable. Raises on failure."""
-    if not os.path.isdir(path):
-        os.makedirs(path)
-    probe = os.path.join(path, ".fcinit_write_test")
-    with open(probe, "w") as fh:
-        fh.write("ok")
-    os.remove(probe)
+    path = Path(path).expanduser()
+    path.mkdir(parents=True, exist_ok=True)
+    probe = path / ".fcinit_write_test"
+    probe.write_text("ok", encoding="utf-8")
+    probe.unlink()
 
 
 def list_backups(backup_dir):
     """Return a list of dicts for the backups in *backup_dir*, newest first."""
     result = []
-    if not os.path.isdir(backup_dir):
+    backup_dir = Path(backup_dir)
+    if not backup_dir.is_dir():
         return result
-    for name in os.listdir(backup_dir):
-        full = os.path.join(backup_dir, name)
+    for entry in backup_dir.iterdir():
         # Any .zip in the backup folder (user-chosen names are allowed)
-        if not name.lower().endswith(".zip") or not os.path.isfile(full):
+        if entry.suffix.lower() != ".zip" or not entry.is_file():
             continue
-        m = BACKUP_PATTERN.match(name)
+        m = BACKUP_PATTERN.match(entry.name)
         dt = None
         if m:
             try:
                 dt = datetime.datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
             except ValueError:
                 pass
-        if dt is None:
-            dt = datetime.datetime.fromtimestamp(os.path.getmtime(full))
         try:
-            size = os.path.getsize(full)
+            stat = entry.stat()
         except OSError:
-            size = 0
-        manifest = read_manifest(full)
-        result.append({"name": name, "path": full, "date": dt, "size": size,
+            stat = None
+        if dt is None:
+            dt = datetime.datetime.fromtimestamp(stat.st_mtime if stat else 0)
+        size = stat.st_size if stat else 0
+        manifest = read_manifest(entry)
+        result.append({"name": entry.name, "path": entry, "date": dt, "size": size,
                        "manifest": manifest,
                        "description": str(manifest.get("description") or "")})
     result.sort(key=lambda b: (b["date"], b["name"]), reverse=True)
@@ -421,7 +482,7 @@ def list_backups(backup_dir):
 def read_manifest(zip_path):
     """Return the manifest dict stored in *zip_path* ({} if missing/unreadable)."""
     try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
+        with zipfile.ZipFile(Path(zip_path), "r") as zf:
             data = json.loads(zf.read(MANIFEST_NAME).decode("utf-8"))
         return data if isinstance(data, dict) else {}
     except Exception:
@@ -447,15 +508,6 @@ def sanitize_backup_name(name):
 # Backup engine
 # =============================================================================
 
-def _backup_dir_filter(dirpath, dirnames, backup_dir):
-    """Directory names below *dirpath* that should be descended into."""
-    return [d for d in dirnames
-            if d not in CACHE_DIR_NAMES
-            and not d.startswith(STAGING_PREFIX)
-            and d != REOPEN_HOOK_NAME
-            and not is_inside(os.path.join(dirpath, d), backup_dir)]
-
-
 def create_backup(env, backup_dir, log, file_name=None, description="", progress_cb=None):
     """
     Zip the config and data dirs into a new archive.
@@ -464,13 +516,14 @@ def create_backup(env, backup_dir, log, file_name=None, description="", progress
     *progress_cb(done, total)* is called after each archived file.
 
     *log(level, text)* is called for progress output.
-    Returns the path of the new zip, or raises on fatal errors.
+    Returns the Path of the new zip, or raises on fatal errors.
     """
+    backup_dir = Path(backup_dir)
     ensure_writable_dir(backup_dir)
 
     sources = []
     for root_name, src in ((ZIP_CONFIG_ROOT, env.config_dir), (ZIP_DATA_ROOT, env.data_dir)):
-        if os.path.isdir(src):
+        if src.is_dir():
             sources.append((root_name, src))
         else:
             log("warn", "Source directory not found, skipped: %s" % src)
@@ -488,8 +541,8 @@ def create_backup(env, backup_dir, log, file_name=None, description="", progress
             sources = [sources[1]]
             log("info", "Config dir is inside the data dir - stored once: %s" % dat_src)
 
-    final_path = os.path.join(backup_dir, file_name or (default_backup_name() + ".zip"))
-    partial_path = final_path + ".partial"
+    final_path = backup_dir / (file_name or (default_backup_name() + ".zip"))
+    partial_path = final_path.with_name(final_path.name + ".partial")
     file_count, skipped = 0, 0
 
     manifest = {
@@ -499,20 +552,30 @@ def create_backup(env, backup_dir, log, file_name=None, description="", progress
         "platform": env.os_name,
         "install_type": env.install_type,
         "freecad_version": env.freecad_version(),
-        "config_dir": env.config_dir,
-        "data_dir": env.data_dir,
+        "config_dir": str(env.config_dir),
+        "data_dir": str(env.data_dir),
         "roots": [r for r, _ in sources],
         "description": (description or "").strip(),
     }
+
+    def prune(candidate):
+        """Directories that must never be descended into."""
+        if candidate.name in CACHE_DIR_NAMES:
+            return True
+        if candidate.name.startswith(STAGING_PREFIX):
+            return True
+        if candidate.name == REOPEN_HOOK_NAME:
+            return True
+        return is_inside(candidate, backup_dir)
 
     # Quick first pass: count files for the progress indicator
     total_estimate = 0
     if progress_cb is not None:
         for _root_name, src in sources:
-            for dirpath, dirnames, filenames in os.walk(src):
-                dirnames[:] = _backup_dir_filter(dirpath, dirnames, backup_dir)
-                total_estimate += sum(1 for f in filenames
-                                      if f not in EXCLUDED_FILE_NAMES and not f.endswith(".tmp"))
+            for _dirpath, _dirs, files in walk_tree(src, prune):
+                total_estimate += sum(1 for f in files
+                                      if f.name not in EXCLUDED_FILE_NAMES
+                                      and not f.name.endswith(".tmp"))
         try:
             progress_cb(0, total_estimate)
         except Exception:
@@ -521,30 +584,24 @@ def create_backup(env, backup_dir, log, file_name=None, description="", progress
     try:
         with zipfile.ZipFile(partial_path, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
             for root_name, src in sources:
-                for dirpath, dirnames, filenames in os.walk(src, onerror=lambda e: log(
-                        "warn", "Cannot read directory: %s" % e)):
-                    # Never descend into the backup folder, restore staging dirs,
-                    # the reopen hook or cache folders
-                    dirnames[:] = _backup_dir_filter(dirpath, dirnames, backup_dir)
-                    rel_dir = os.path.relpath(dirpath, src)
-                    arc_dir = root_name if rel_dir == "." else "/".join(
-                        [root_name] + rel_dir.split(os.sep))
-                    if not filenames and not dirnames:
+                for dirpath, dirnames, files in walk_tree(
+                        src, prune,
+                        on_error=lambda exc: log("warn", "Cannot read directory: %s" % exc)):
+                    rel_parts = dirpath.relative_to(src).parts
+                    arc_dir = "/".join((root_name,) + rel_parts)
+                    if not files and not dirnames:
                         # Preserve empty directories
                         zf.writestr(arc_dir + "/", "")
-                    for fname in filenames:
-                        if fname in EXCLUDED_FILE_NAMES or fname.endswith(".tmp"):
+                    for entry in files:
+                        if entry.name in EXCLUDED_FILE_NAMES or entry.name.endswith(".tmp"):
                             continue
-                        full = os.path.join(dirpath, fname)
-                        if not os.path.isfile(full):  # sockets, broken links, ...
-                            continue
-                        arcname = arc_dir + "/" + fname
+                        arcname = arc_dir + "/" + entry.name
                         try:
-                            zf.write(full, arcname)
+                            zf.write(entry, arcname)
                             file_count += 1
-                        except (IOError, OSError, ValueError) as e:
+                        except (OSError, ValueError) as e:
                             skipped += 1
-                            log("warn", "Skipped locked/unreadable file: %s (%s)" % (full, e))
+                            log("warn", "Skipped locked/unreadable file: %s (%s)" % (entry, e))
                         if progress_cb is not None:
                             try:
                                 progress_cb(file_count + skipped,
@@ -552,11 +609,11 @@ def create_backup(env, backup_dir, log, file_name=None, description="", progress
                             except Exception:
                                 pass
             zf.writestr(MANIFEST_NAME, json.dumps(manifest, indent=2))
-        os.replace(partial_path, final_path)
+        partial_path.replace(final_path)
     except Exception:
-        if os.path.exists(partial_path):
+        if partial_path.exists():
             try:
-                os.remove(partial_path)
+                partial_path.unlink()
             except OSError:
                 pass
         raise
@@ -572,7 +629,8 @@ def create_backup(env, backup_dir, log, file_name=None, description="", progress
 
 def validate_backup(zip_path):
     """Raise a descriptive error if *zip_path* is not a usable backup. Returns manifest dict."""
-    if not os.path.isfile(zip_path):
+    zip_path = Path(zip_path)
+    if not zip_path.is_file():
         raise RuntimeError("Backup file not found: %s" % zip_path)
     if not zipfile.is_zipfile(zip_path):
         raise RuntimeError("Not a valid zip file: %s" % zip_path)
@@ -613,6 +671,7 @@ def _safe_extract_root(zf, root_name, target_dir, log, only_prefix=None,
     """
     count = 0
     prefix = root_name + "/"
+    target_dir = Path(target_dir)
     target_norm = norm(target_dir)
     for info in zf.infolist():
         name = info.filename.replace("\\", "/")
@@ -623,24 +682,21 @@ def _safe_extract_root(zf, root_name, target_dir, log, only_prefix=None,
             continue
         if not _entry_selected(rel, only_prefix, exclude_prefixes):
             continue
-        if os.path.basename(rel.rstrip("/")) in EXCLUDED_FILE_NAMES:
+        if Path(rel.rstrip("/")).name in EXCLUDED_FILE_NAMES:
             continue
-        dest = os.path.join(target_dir, *[p for p in rel.split("/") if p])
+        dest = target_dir.joinpath(*[p for p in rel.split("/") if p])
         if not is_inside(dest, target_norm):
             log("warn", "Skipped unsafe path in archive: %s" % name)
             continue
         if name.endswith("/"):
-            if not os.path.isdir(dest):
-                os.makedirs(dest)
+            dest.mkdir(parents=True, exist_ok=True)
             continue
-        parent = os.path.dirname(dest)
-        if not os.path.isdir(parent):
-            os.makedirs(parent)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with zf.open(info) as src, open(dest, "wb") as out:
+            with zf.open(info) as src, dest.open("wb") as out:
                 shutil.copyfileobj(src, out)
             count += 1
-        except (IOError, OSError) as e:
+        except OSError as e:
             log("warn", "Could not write %s (%s)" % (dest, e))
         if progress_cb is not None:
             try:
@@ -690,8 +746,8 @@ def extract_backup(zip_path, config_target, data_target, log, selected_parts=Non
     """
     total = 0
     plan = _extraction_plan(selected_parts)
-    targets = {ZIP_CONFIG_ROOT: config_target, ZIP_DATA_ROOT: data_target}
-    with zipfile.ZipFile(zip_path, "r") as zf:
+    targets = {ZIP_CONFIG_ROOT: Path(config_target), ZIP_DATA_ROOT: Path(data_target)}
+    with zipfile.ZipFile(Path(zip_path), "r") as zf:
         state = {"done": 0, "total": 0}
         if progress_cb is not None:
             for info in zf.infolist():
@@ -715,8 +771,7 @@ def extract_backup(zip_path, config_target, data_target, log, selected_parts=Non
 
         for root_name, only, excl in plan:
             target = targets[root_name]
-            if not os.path.isdir(target):
-                os.makedirs(target)
+            target.mkdir(parents=True, exist_ok=True)
             n = _safe_extract_root(zf, root_name, target, log, only_prefix=only,
                                    exclude_prefixes=excl,
                                    progress_cb=tick if progress_cb is not None else None)
@@ -733,7 +788,7 @@ def collect_open_documents():
     try:
         for doc in FreeCAD.listDocuments().values():
             fn = getattr(doc, "FileName", "")
-            if fn and os.path.isfile(fn):
+            if fn and Path(fn).is_file():
                 paths.append(fn)
     except Exception:
         pass
@@ -777,27 +832,27 @@ def linux_relaunch_command(env):
     """Return the shell command (list) used to start FreeCAD again on Linux."""
     if env.install_type == "AppImage":
         appimage = os.environ.get("APPIMAGE")
-        if appimage and os.path.isfile(appimage):
+        if appimage and Path(appimage).is_file():
             return [appimage]
     if env.install_type == "Flatpak":
         return ["flatpak", "run", env.flatpak_id or FLATPAK_DEFAULT_ID]
     if env.install_type == "Snap":
-        if os.path.exists("/snap/bin/freecad"):
+        if Path("/snap/bin/freecad").exists():
             return ["/snap/bin/freecad"]
         return ["snap", "run", "freecad"]
 
     # Native: the running executable is the most reliable choice
     try:
-        exe = os.readlink("/proc/self/exe")
-        if exe and "python" not in os.path.basename(exe).lower() and os.access(exe, os.X_OK):
-            return [exe]
+        exe = Path("/proc/self/exe").resolve()
+        if exe.name and "python" not in exe.name.lower() and os.access(str(exe), os.X_OK):
+            return [str(exe)]
     except OSError:
         pass
     for cand in ("freecad", "FreeCAD", "freecad-appimage", "freecad-daily"):
         found = shutil.which(cand)
         if found:
             return [found]
-    if sys.executable and "python" not in os.path.basename(sys.executable).lower():
+    if sys.executable and "python" not in Path(sys.executable).name.lower():
         return [sys.executable]
     return []
 
@@ -818,7 +873,7 @@ def flatpak_start_on_host(script, log_path):
              'systemd-run --user --collect --quiet /bin/sh "$0"; exit $?; '
              'else nohup /bin/sh "$0" >/dev/null 2>&1 </dev/null & exit 0; fi')
     try:
-        proc = subprocess.run(["flatpak-spawn", "--host", "/bin/sh", "-c", inner, script],
+        proc = subprocess.run(["flatpak-spawn", "--host", "/bin/sh", "-c", inner, str(script)],
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, timeout=20)
     except Exception as e:
@@ -846,11 +901,10 @@ def macos_app_bundle():
     for candidate in (sys.executable, getattr(sys, "argv", [""])[0]):
         if not candidate:
             continue
-        path = os.path.realpath(candidate)
-        while path and path != os.path.dirname(path):
-            if path.endswith(".app"):
-                return path
-            path = os.path.dirname(path)
+        path = Path(candidate).resolve()
+        for parent in [path] + list(path.parents):
+            if parent.name.endswith(".app"):
+                return str(parent)
     return None
 
 
@@ -867,11 +921,11 @@ def write_unix_restore_script(env, script_path, staging_dir, doc_paths,
     lines = [
         "#!/bin/sh",
         "# FCinit restore helper - generated %s" % datetime.datetime.now().isoformat(timespec="seconds"),
-        "exec >>%s 2>&1" % q(log_path),
+        "exec >>%s 2>&1" % q(str(log_path)),
         'echo "=== FCinit restore started $(date) ==="',
-        "STAGING=%s" % q(staging_dir),
-        "CONFIG_DIR=%s" % q(env.config_dir),
-        "DATA_DIR=%s" % q(env.data_dir),
+        "STAGING=%s" % q(str(staging_dir)),
+        "CONFIG_DIR=%s" % q(str(env.config_dir)),
+        "DATA_DIR=%s" % q(str(env.data_dir)),
         "",
         "# a) wait for FreeCAD to exit",
     ]
@@ -931,9 +985,10 @@ def write_unix_restore_script(env, script_path, staging_dir, doc_paths,
         lines.append('echo "FreeCAD executable unknown - please start FreeCAD manually."')
     lines += ['echo "=== FCinit restore finished $(date) ==="', 'rm -f "$0"', ""]
 
-    with open(script_path, "w", encoding="utf-8", newline="\n") as fh:
+    script_path = Path(script_path)
+    with script_path.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write("\n".join(lines))
-    os.chmod(script_path, 0o755)
+    script_path.chmod(0o755)
 
 
 def write_relaunch_script(script_path, wait_mode, relaunch_cmd, doc_paths, log_path,
@@ -961,7 +1016,7 @@ def write_relaunch_script(script_path, wait_mode, relaunch_cmd, doc_paths, log_p
     cmd = " ".join(q(c) for c in list(relaunch_cmd) + list(doc_paths))
     lines = [
         "#!/bin/sh",
-        "exec >>%s 2>&1" % q(log_path),
+        "exec >>%s 2>&1" % q(str(log_path)),
         'echo "=== FCinit %s relaunch helper started $(date) ==="' % __Version__,
     ] + pre + [
         "N=0",
@@ -981,7 +1036,7 @@ def write_relaunch_script(script_path, wait_mode, relaunch_cmd, doc_paths, log_p
     ]
     for hf in hook_files:
         lines.append('[ -f %s ] && echo "Reopen hook present: %s" || echo "Reopen hook MISSING: %s"'
-                     % (q(hf), hf.replace('"', ''), hf.replace('"', '')))
+                     % (q(str(hf)), hf, hf))
     lines += [
         'echo "Starting: %s"' % cmd.replace('"', '\\"'),
         "nohup %s >/dev/null 2>&1 </dev/null &" % cmd,
@@ -989,14 +1044,14 @@ def write_relaunch_script(script_path, wait_mode, relaunch_cmd, doc_paths, log_p
         'rm -f "$0"',
         "",
     ]
-    with open(script_path, "w", encoding="utf-8", newline="\n") as fh:
+    script_path = Path(script_path)
+    with script_path.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write("\n".join(lines))
-    os.chmod(script_path, 0o755)
+    script_path.chmod(0o755)
 
-
-REOPEN_HOOK_NAME = "FCinit_reopen_once"
 
 REOPEN_HOOK_TEMPLATE = '''# FCinit one-shot startup hook - generated %(created)s
+#
 # Re-opens the documents that were open before a settings restore,
 # then deletes this folder. Safe to delete manually.
 def _fcinit_log(text):
@@ -1010,21 +1065,23 @@ def _fcinit_log(text):
 
 def _fcinit_reopen_once():
     import os, shutil
+    from pathlib import Path
     import FreeCAD, FreeCADGui
     docs = %(docs)r
     hook_dirs = %(hook_dirs)r
-    if not any(os.path.isdir(d) for d in hook_dirs):
+    if not any(Path(d).is_dir() for d in hook_dirs):
         return  # another copy of this hook already did the job
     for d in hook_dirs:
         shutil.rmtree(d, ignore_errors=True)
     _fcinit_log("running, documents: %%s" %% docs)
     try:
         def key(p):
-            return os.path.normcase(os.path.realpath(p))
+            text = str(Path(p).resolve())
+            return text.lower() if os.name == "nt" else text
         already = set(key(d.FileName) for d in FreeCAD.listDocuments().values()
                       if getattr(d, "FileName", ""))
         for p in docs:
-            if not os.path.isfile(p):
+            if not Path(p).is_file():
                 FreeCAD.Console.PrintWarning("FCinit: file not found, not reopened: %%s\\n" %% p)
                 _fcinit_log("file not found: %%s" %% p)
             elif key(p) not in already:
@@ -1041,12 +1098,9 @@ def _fcinit_reopen_once():
 _fcinit_log("loaded by FreeCAD")
 try:
     try:
-        from PySide import QtCore as _fcinit_qtcore
+        from PySide6 import QtCore as _fcinit_qtcore
     except ImportError:
-        try:
-            from PySide6 import QtCore as _fcinit_qtcore
-        except ImportError:
-            from PySide2 import QtCore as _fcinit_qtcore
+        from PySide import QtCore as _fcinit_qtcore
     _fcinit_qtcore.QTimer.singleShot(%(delay_ms)d, _fcinit_reopen_once)
 except Exception as _fcinit_e:
     _fcinit_log("timer failed (%%s) - opening directly" %% _fcinit_e)
@@ -1063,28 +1117,27 @@ def user_mod_roots(env):
 
     def add(p):
         if p:
-            p = os.path.normpath(p)
+            p = Path(p)
             if p not in roots:
                 roots.append(p)
 
-    for api in ("getUserAppDataDir",):
-        try:
-            base = getattr(FreeCAD, api)()
-            if base:
-                add(os.path.join(base, "Mod"))
-        except Exception:
-            pass
+    try:
+        base = FreeCAD.getUserAppDataDir()
+        if base:
+            add(Path(base) / "Mod")
+    except Exception:
+        pass
     # Parents of the Mod dirs FreeCAD actually loaded that live in the user's area
-    home = os.path.expanduser("~")
+    home = Path.home()
     for d in list(getattr(FreeCAD, "__ModDirs__", []) or []):
         try:
-            parent = os.path.dirname(os.path.normpath(d))
-            if os.path.basename(parent) == "Mod" and is_inside(parent, home):
+            parent = Path(d).parent
+            if parent.name == "Mod" and is_inside(parent, home):
                 add(parent)
         except Exception:
             pass
     if not roots:
-        add(os.path.join(env.data_dir, "Mod"))
+        add(Path(env.data_dir) / "Mod")
     return roots
 
 
@@ -1096,21 +1149,19 @@ def write_reopen_hook(env, doc_paths, log_path, delay_ms=3000):
     command-line arguments reaching FreeCAD (unreliable for Flatpak/Snap).
     Returns the list of InitGui.py files written.
     """
-    hook_dirs = [os.path.join(r, REOPEN_HOOK_NAME) for r in user_mod_roots(env)]
+    hook_dirs = [r / REOPEN_HOOK_NAME for r in user_mod_roots(env)]
     code = REOPEN_HOOK_TEMPLATE % {
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
         "docs": list(doc_paths),
-        "hook_dirs": hook_dirs,
-        "log_path": log_path,
+        "hook_dirs": [str(d) for d in hook_dirs],
+        "log_path": str(log_path),
         "delay_ms": int(delay_ms),
     }
     written = []
     for d in hook_dirs:
-        if not os.path.isdir(d):
-            os.makedirs(d)
-        f = os.path.join(d, "InitGui.py")
-        with open(f, "w", encoding="utf-8") as fh:
-            fh.write(code)
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "InitGui.py"
+        f.write_text(code, encoding="utf-8")
         written.append(f)
     return written
 
@@ -1130,8 +1181,7 @@ def write_windows_restore_bat(env, bat_path, staging_dir, doc_paths, relaunch_ex
     """
     pid = os.getpid()
     docs = " ".join('"%s"' % d for d in doc_paths)
-    import ntpath
-    exe_dir = ntpath.dirname(relaunch_exe) if relaunch_exe else ""
+    exe_dir = str(PureWindowsPath(relaunch_exe).parent) if relaunch_exe else ""
     lines = [
         "@echo off",
         "%SystemRoot%\\System32\\chcp.com 65001 >NUL",
@@ -1192,7 +1242,8 @@ def write_windows_restore_bat(env, bat_path, staging_dir, doc_paths, relaunch_ex
         "",
     ]
     # UTF-8 + "chcp 65001" (first line) keeps non-ASCII paths intact.
-    with open(bat_path, "w", encoding="utf-8", newline="\r\n") as fh:
+    bat_path = Path(bat_path)
+    with bat_path.open("w", encoding="utf-8", newline="\r\n") as fh:
         fh.write("\n".join(lines))
 
 
@@ -1203,35 +1254,35 @@ def find_windows_freecad_exe():
     try:
         home = FreeCAD.getHomePath()
         if home:
-            candidates += [os.path.join(home, "bin", "FreeCAD.exe"), os.path.join(home, "FreeCAD.exe")]
+            candidates += [Path(home) / "bin" / "FreeCAD.exe", Path(home) / "FreeCAD.exe"]
     except Exception:
         pass
-    exe = sys.executable or ""
-    base = os.path.basename(exe).lower()
-    if exe and base == "freecad.exe":
+    exe = Path(sys.executable) if sys.executable else None
+    if exe is not None and exe.name.lower() == "freecad.exe":
         candidates.insert(0, exe)
-    if exe:
-        d = os.path.dirname(exe)
-        candidates += [os.path.join(d, "FreeCAD.exe"), os.path.join(d, "bin", "FreeCAD.exe"),
-                       os.path.join(os.path.dirname(d), "bin", "FreeCAD.exe")]
+    if exe is not None:
+        candidates += [exe.parent / "FreeCAD.exe", exe.parent / "bin" / "FreeCAD.exe",
+                       exe.parent.parent / "bin" / "FreeCAD.exe"]
     for envvar in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
         root = os.environ.get(envvar)
         if not root:
             continue
+        root = Path(root)
         try:
-            entries = sorted(os.listdir(root), reverse=True)  # newest version first
+            entries = sorted((p for p in root.iterdir() if p.is_dir()),
+                             key=lambda p: p.name.lower(), reverse=True)  # newest first
         except OSError:
             continue
         for entry in entries:
-            if entry.lower().startswith("freecad"):
-                candidates.append(os.path.join(root, entry, "bin", "FreeCAD.exe"))
-                candidates.append(os.path.join(root, entry, "FreeCAD.exe"))
+            if entry.name.lower().startswith("freecad"):
+                candidates.append(entry / "bin" / "FreeCAD.exe")
+                candidates.append(entry / "FreeCAD.exe")
     found = shutil.which("FreeCAD") or shutil.which("FreeCAD.exe")
     if found:
-        candidates.append(found)
+        candidates.append(Path(found))
     for c in candidates:
-        if c and os.path.isfile(c):
-            return c
+        if c is not None and c.is_file():
+            return str(c)
     return ""
 
 
@@ -1241,25 +1292,26 @@ def open_folder_in_file_manager(folder):
     Qt's QDesktopServices goes through the desktop portal inside Flatpak/Snap,
     so it is tried first; OS commands are the fallback.
     """
+    folder = Path(folder)
     try:
-        if QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(folder)):
+        if QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(folder))):
             return True, "QDesktopServices"
     except Exception:
         pass
     candidates = []
     if sys.platform.startswith("win"):
         try:
-            os.startfile(folder)  # noqa: only exists on Windows
+            os.startfile(str(folder))  # noqa: only exists on Windows
             return True, "os.startfile"
         except Exception:
-            candidates.append(["explorer", os.path.normpath(folder)])
+            candidates.append(["explorer", str(folder)])
     elif sys.platform == "darwin":
-        candidates.append(["open", folder])
+        candidates.append(["open", str(folder)])
     else:
-        candidates.append(["xdg-open", folder])
-        candidates.append(["gio", "open", folder])
-        if os.path.exists("/.flatpak-info") and shutil.which("flatpak-spawn"):
-            candidates.append(["flatpak-spawn", "--host", "xdg-open", folder])
+        candidates.append(["xdg-open", str(folder)])
+        candidates.append(["gio", "open", str(folder)])
+        if Path("/.flatpak-info").exists() and shutil.which("flatpak-spawn"):
+            candidates.append(["flatpak-spawn", "--host", "xdg-open", str(folder)])
     last = "no file manager command found"
     for cmd in candidates:
         if not (shutil.which(cmd[0]) or cmd[0] == "explorer"):
@@ -1316,8 +1368,8 @@ class SetupDialog(QtWidgets.QDialog):
             layout.addWidget(QtWidgets.QLabel("Backup folder:"))
 
         row = QtWidgets.QHBoxLayout()
-        self.edit = QtWidgets.QLineEdit(current_dir)
-        browse = QtWidgets.QPushButton("Browse…")
+        self.edit = QtWidgets.QLineEdit(str(current_dir))
+        browse = QtWidgets.QPushButton("Browse...")
         browse.clicked.connect(self._browse)
         row.addWidget(self.edit, 1)
         row.addWidget(browse)
@@ -1330,25 +1382,27 @@ class SetupDialog(QtWidgets.QDialog):
         layout.addWidget(buttons)
 
     def _browse(self):
-        start = self.edit.text().strip() or os.path.expanduser("~")
-        if not os.path.isdir(start):
-            start = os.path.expanduser("~")
-        chosen = QtWidgets.QFileDialog.getExistingDirectory(self, "Select backup folder", start)
+        text = self.edit.text().strip()
+        start = Path(text).expanduser() if text else Path.home()
+        if not start.is_dir():
+            start = Path.home()
+        chosen = QtWidgets.QFileDialog.getExistingDirectory(self, "Select backup folder", str(start))
         if chosen:
-            self.edit.setText(os.path.normpath(chosen))
+            self.edit.setText(str(Path(chosen)))
 
     def _accept(self):
-        path = os.path.expanduser(self.edit.text().strip())
-        if not path:
+        text = self.edit.text().strip()
+        if not text:
             QtWidgets.QMessageBox.warning(self, APP_NAME, "Please enter a backup folder.")
             return
+        path = Path(text).expanduser()
         try:
             ensure_writable_dir(path)
         except Exception as e:
             QtWidgets.QMessageBox.critical(
                 self, APP_NAME, "The folder cannot be created or is not writable:\n%s\n\n%s" % (path, e))
             return
-        self.edit.setText(os.path.abspath(path))
+        self.edit.setText(str(path.resolve()))
         self.accept()
 
     def selected_dir(self):
@@ -1406,6 +1460,35 @@ class PartialRestoreDialog(QtWidgets.QDialog):
 
 
 # =============================================================================
+# GUI: backup list widget
+# =============================================================================
+
+class BackupListWidget(QtWidgets.QListWidget):
+    """
+    QListWidget that reports Delete and F2 itself.
+
+    An event filter installed on the list is not called reliably inside
+    FreeCAD's main window, so the keys are handled here instead - keyPressEvent
+    on the widget itself cannot be lost the same way.
+    """
+
+    delete_requested = QtCore.Signal()
+    rename_requested = QtCore.Signal()
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == QtCore.Qt.Key_Delete:
+            self.delete_requested.emit()
+            event.accept()
+            return
+        if key == QtCore.Qt.Key_F2:
+            self.rename_requested.emit()
+            event.accept()
+            return
+        super(BackupListWidget, self).keyPressEvent(event)
+
+
+# =============================================================================
 # GUI: main window
 # =============================================================================
 
@@ -1427,11 +1510,11 @@ class MainDialog(QtWidgets.QDialog):
         self._geometry_saved = False
         self._build_ui()
         self.refresh()
-        self.log("info", "FCinit macro version %s (%s)" % (__Version__, os.path.abspath(__file__)
-                                                             if "__file__" in globals() else "?"))
+        self.log("info", "FCinit macro version %s (%s)" % (
+            __Version__, str(Path(__file__).resolve()) if "__file__" in globals() else "?"))
         self.log("info", "Environment: %s, FreeCAD %s" % (env.description(), env.freecad_version()))
         for label, path in (("Config dir", env.config_dir), ("Data dir", env.data_dir)):
-            if not os.path.isdir(path):
+            if not path.is_dir():
                 self.log("warn", "%s does not exist: %s" % (label, path))
 
     # -- UI construction -----------------------------------------------------
@@ -1457,17 +1540,28 @@ class MainDialog(QtWidgets.QDialog):
         layout.addWidget(QtWidgets.QLabel(
             "<b>Available backups:</b> (newest first; F2 = rename, Delete = delete, "
             "right-click for more; hover for details)"))
-        self.list_backups = QtWidgets.QListWidget()
+        self.list_backups = BackupListWidget()
         self.list_backups.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.list_backups.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.list_backups.customContextMenuRequested.connect(self._on_backup_context_menu)
+        self.list_backups.delete_requested.connect(self.on_delete_backup)
+        self.list_backups.rename_requested.connect(self.on_rename_backup)
         self.list_backups.installEventFilter(self)
+        self.list_backups.viewport().installEventFilter(self)
         layout.addWidget(self.list_backups, 2)
+
+        # Fallback: works even when the list does not have focus. The list must be
+        # kept in self._shortcuts, otherwise Python may collect the objects and the
+        # shortcuts stop working.
+        self._shortcuts = [
+            make_shortcut(QtCore.Qt.Key_Delete, self, self.on_delete_backup),
+            make_shortcut(QtCore.Qt.Key_F2, self, self.on_rename_backup),
+        ]
 
         btns = QtWidgets.QHBoxLayout()
         self.btn_backup = QtWidgets.QPushButton("Backup")
         self.btn_restore = QtWidgets.QPushButton("Restore")
-        self.btn_restore_file = QtWidgets.QPushButton("Restore from file…")
+        self.btn_restore_file = QtWidgets.QPushButton("Restore from file...")
         self.btn_settings = QtWidgets.QPushButton("Settings")
         self.btn_close = QtWidgets.QPushButton("Close")
         self.btn_backup.clicked.connect(self.on_backup)
@@ -1556,8 +1650,11 @@ class MainDialog(QtWidgets.QDialog):
 
     def refresh(self):
         env = self.env
+
         def mark(p):
-            return p if os.path.isdir(p) else "%s  (missing)" % p
+            p = Path(p)
+            return str(p) if p.is_dir() else "%s  (missing)" % p
+
         self.lbl_env.setText(env.description())
         self.lbl_cfg.setText(mark(env.config_dir))
         self.lbl_data.setText(mark(env.data_dir))
@@ -1577,7 +1674,7 @@ class MainDialog(QtWidgets.QDialog):
                 one_line = " ".join(desc.split())
                 text += "    — " + (one_line if len(one_line) <= 50 else one_line[:47] + "...")
             item = QtWidgets.QListWidgetItem(text)
-            item.setData(QtCore.Qt.UserRole, b["path"])
+            item.setData(QtCore.Qt.UserRole, str(b["path"]))
             item.setToolTip(self._backup_tooltip(b, date_txt))
             self.list_backups.addItem(item)
         if not backups:
@@ -1657,14 +1754,15 @@ class MainDialog(QtWidgets.QDialog):
             else:
                 path, _flt = QtWidgets.QFileDialog.getSaveFileName(
                     self, "Save document '%s'" % label,
-                    os.path.join(os.path.expanduser("~"), label + ".FCStd"),
+                    str(Path.home() / (label + ".FCStd")),
                     "FreeCAD documents (*.FCStd)")
                 if not path:
                     self.log("warn", "Save of '%s' cancelled." % label)
                     return False
-                if not path.lower().endswith(".fcstd"):
-                    path += ".FCStd"
-                doc.saveAs(path)
+                target = Path(path)
+                if target.suffix.lower() != ".fcstd":
+                    target = target.with_suffix(".FCStd")
+                doc.saveAs(str(target))
             self.log("ok", "Saved document: %s" % doc.FileName)
             return True
         except Exception as e:
@@ -1709,8 +1807,8 @@ class MainDialog(QtWidgets.QDialog):
             self._progress_start("Backing up")
             path = create_backup(self.env, backup_dir, self.log, file_name,
                                  description=description, progress_cb=self._progress_update)
-            self.log("ok", "Backup created: %s (%s)" % (os.path.basename(path),
-                                                       human_size(os.path.getsize(path))))
+            self.log("ok", "Backup created: %s (%s)" % (path.name,
+                                                       human_size(path.stat().st_size)))
         except PermissionError as e:
             self.log("error", "Permission denied: %s" % e)
         except Exception as e:
@@ -1726,6 +1824,7 @@ class MainDialog(QtWidgets.QDialog):
         Ask for the zip file name and an optional description.
         Returns ('name.zip', 'description') or None if cancelled.
         """
+        backup_dir = Path(backup_dir)
         suggestion = default_backup_name()
         while True:
             text, ok = QtWidgets.QInputDialog.getText(
@@ -1739,7 +1838,7 @@ class MainDialog(QtWidgets.QDialog):
                 continue
             if file_name != text.strip() and file_name != text.strip() + ".zip":
                 self.log("info", "File name adjusted to: %s" % file_name)
-            if os.path.exists(os.path.join(backup_dir, file_name)):
+            if (backup_dir / file_name).exists():
                 r = QtWidgets.QMessageBox.question(
                     self, APP_NAME, "'%s' already exists.\n\nOverwrite it?" % file_name,
                     QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
@@ -1753,16 +1852,18 @@ class MainDialog(QtWidgets.QDialog):
                 return None
             return file_name, (desc or "").strip()
 
-    # -- delete a backup -----------------------------------------------------
+    # -- delete / rename a backup --------------------------------------------
     def eventFilter(self, obj, event):
-        if (obj is getattr(self, "list_backups", None)
-                and event.type() == QtCore.QEvent.KeyPress):
-            if event.key() == QtCore.Qt.Key_Delete:
-                self.on_delete_backup()
-                return True
-            if event.key() == QtCore.Qt.Key_F2:
-                self.on_rename_backup()
-                return True
+        lst = getattr(self, "list_backups", None)
+        if lst is not None and event.type() == KEY_PRESS:
+            if obj is lst or obj is lst.viewport():
+                key = event.key()
+                if key == QtCore.Qt.Key_Delete:
+                    self.on_delete_backup()
+                    return True
+                if key == QtCore.Qt.Key_F2:
+                    self.on_rename_backup()
+                    return True
         return super(MainDialog, self).eventFilter(obj, event)
 
     def _on_backup_context_menu(self, pos):
@@ -1791,8 +1892,8 @@ class MainDialog(QtWidgets.QDialog):
             self.on_delete_backup()
 
     def on_open_backup_folder(self):
-        folder = self.config.backup_dir
-        if not os.path.isdir(folder):
+        folder = Path(self.config.backup_dir)
+        if not folder.is_dir():
             QtWidgets.QMessageBox.warning(self, APP_NAME, "The backup folder does not exist:\n%s" % folder)
             self.log("error", "Backup folder does not exist: %s" % folder)
             return
@@ -1808,8 +1909,8 @@ class MainDialog(QtWidgets.QDialog):
         path = self._selected_backup()
         if not path:
             return
-        backup_dir = os.path.dirname(path)
-        old_name = os.path.basename(path)
+        backup_dir = path.parent
+        old_name = path.name
         # pre-fill without .zip so the user edits just the stem
         suggestion = old_name[:-4] if old_name.lower().endswith(".zip") else old_name
         while True:
@@ -1826,8 +1927,8 @@ class MainDialog(QtWidgets.QDialog):
             if new_name == old_name:
                 self.log("info", "Name unchanged.")
                 return
-            new_path = os.path.join(backup_dir, new_name)
-            if os.path.exists(new_path):
+            new_path = backup_dir / new_name
+            if new_path.exists():
                 r = QtWidgets.QMessageBox.question(
                     self, APP_NAME, "'%s' already exists.\n\nOverwrite it?" % new_name,
                     QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
@@ -1836,7 +1937,7 @@ class MainDialog(QtWidgets.QDialog):
                     suggestion = new_name[:-4]
                     continue
             try:
-                os.replace(path, new_path)
+                path.replace(new_path)
                 self.log("ok", "Renamed: %s  →  %s" % (old_name, new_name))
             except OSError as e:
                 self.log("error", "Could not rename: %s" % e)
@@ -1847,7 +1948,7 @@ class MainDialog(QtWidgets.QDialog):
         path = self._selected_backup()
         if not path:
             return
-        name = os.path.basename(path)
+        name = path.name
         r = QtWidgets.QMessageBox.question(
             self, APP_NAME, "Are you sure you want to delete this backup?\n\n%s" % name,
             QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel,
@@ -1856,7 +1957,7 @@ class MainDialog(QtWidgets.QDialog):
             self.log("info", "Delete cancelled.")
             return
         try:
-            os.remove(path)
+            path.unlink()
             self.log("ok", "Backup deleted: %s" % name)
         except FileNotFoundError:
             self.log("warn", "Backup no longer exists: %s" % name)
@@ -1868,7 +1969,8 @@ class MainDialog(QtWidgets.QDialog):
         item = self.list_backups.currentItem()
         if item is None:
             return None
-        return item.data(QtCore.Qt.UserRole)
+        value = item.data(QtCore.Qt.UserRole)
+        return Path(value) if value else None
 
     def on_restore(self):
         zip_path = self._selected_backup()
@@ -1879,15 +1981,15 @@ class MainDialog(QtWidgets.QDialog):
         self._restore_flow(zip_path)
 
     def on_restore_from_file(self):
-        start = self.config.backup_dir if os.path.isdir(self.config.backup_dir) \
-            else os.path.expanduser("~")
+        backup_dir = Path(self.config.backup_dir)
+        start = backup_dir if backup_dir.is_dir() else Path.home()
         path, _flt = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Restore from backup file", start, "Zip archives (*.zip);;All files (*)")
+            self, "Restore from backup file", str(start), "Zip archives (*.zip);;All files (*)")
         if not path:
             self.log("info", "Restore from file cancelled.")
             return
         self.log("info", "Restore from file: %s" % path)
-        self._restore_flow(path)
+        self._restore_flow(Path(path))
 
     def _compatibility_issues(self, manifest):
         """List of (what, backup_value, current_value) that differ."""
@@ -1951,7 +2053,7 @@ class MainDialog(QtWidgets.QDialog):
                                  description="Automatic backup before restore",
                                  progress_cb=self._progress_update)
             self.log("ok", "Safety backup created: %s (%s)" % (
-                os.path.basename(path), human_size(os.path.getsize(path))))
+                path.name, human_size(path.stat().st_size)))
             return path
         except Exception as e:
             self.log("warn", "Automatic safety backup failed (%s) - continuing with restore." % e)
@@ -1962,7 +2064,8 @@ class MainDialog(QtWidgets.QDialog):
 
     def _restore_flow(self, zip_path):
         """Shared restore flow for list items and arbitrary zip files."""
-        name = os.path.basename(zip_path)
+        zip_path = Path(zip_path)
+        name = zip_path.name
 
         # Validate archive before asking anything else
         try:
@@ -2023,23 +2126,23 @@ class MainDialog(QtWidgets.QDialog):
 
     def _prepare_staging(self, zip_path, selected_parts=None):
         """Extract the backup into a staging dir inside the backup folder."""
-        backup_dir = self.config.backup_dir
+        backup_dir = Path(self.config.backup_dir)
         ensure_writable_dir(backup_dir)
         # Clean up leftovers from earlier, interrupted restores
-        for entry in os.listdir(backup_dir):
-            if entry.startswith(STAGING_PREFIX):
-                shutil.rmtree(os.path.join(backup_dir, entry), ignore_errors=True)
-        staging = os.path.join(backup_dir, STAGING_PREFIX + timestamp())
-        os.makedirs(staging)
-        self.log("info", "Preparing restore from %s ..." % os.path.basename(zip_path))
-        self._extract_with_progress(zip_path, os.path.join(staging, ZIP_CONFIG_ROOT),
-                                    os.path.join(staging, ZIP_DATA_ROOT), selected_parts,
+        for entry in backup_dir.iterdir():
+            if entry.name.startswith(STAGING_PREFIX):
+                shutil.rmtree(entry, ignore_errors=True)
+        staging = backup_dir / (STAGING_PREFIX + timestamp())
+        staging.mkdir(parents=True, exist_ok=True)
+        self.log("info", "Preparing restore from %s ..." % Path(zip_path).name)
+        self._extract_with_progress(zip_path, staging / ZIP_CONFIG_ROOT,
+                                    staging / ZIP_DATA_ROOT, selected_parts,
                                     "Preparing restore")
         return staging
 
     def _write_reopen_file(self, doc_paths):
-        path = os.path.join(self.config.backup_dir, REOPEN_FILE_NAME)
-        with open(path, "w", encoding="utf-8") as fh:
+        path = Path(self.config.backup_dir) / REOPEN_FILE_NAME
+        with path.open("w", encoding="utf-8") as fh:
             json.dump({"documents": doc_paths,
                        "created": datetime.datetime.now().isoformat(timespec="seconds")}, fh, indent=2)
         return path
@@ -2057,13 +2160,13 @@ class MainDialog(QtWidgets.QDialog):
         env = self.env
         # (the Save offer already ran in on_restore)
         doc_paths = collect_open_documents()
-        backup_dir = self.config.backup_dir
+        backup_dir = Path(self.config.backup_dir)
         ensure_writable_dir(backup_dir)
-        log_path = os.path.join(backup_dir, "FCinit_restore.log")
-        script = os.path.join(backup_dir, "FCinit_relaunch.sh")
+        log_path = backup_dir / "FCinit_restore.log"
+        script = backup_dir / "FCinit_relaunch.sh"
 
         # 1) restore the files now
-        self.log("info", "Restoring %s into the live folders ..." % os.path.basename(zip_path))
+        self.log("info", "Restoring %s into the live folders ..." % Path(zip_path).name)
         self._extract_with_progress(zip_path, env.config_dir, env.data_dir, selected_parts,
                                     "Restoring")
         self.log("ok", "Files restored.")
@@ -2074,7 +2177,7 @@ class MainDialog(QtWidgets.QDialog):
         if doc_paths:
             self.log("info", "Documents to reopen: %s" % ", ".join(doc_paths))
             try:
-                with open(log_path, "a", encoding="utf-8") as fh:
+                with log_path.open("a", encoding="utf-8") as fh:
                     fh.write("\n=== FCinit restore %s ===\nDocuments to reopen: %s\n" % (
                         datetime.datetime.now().isoformat(timespec="seconds"), doc_paths))
             except OSError:
@@ -2107,7 +2210,7 @@ class MainDialog(QtWidgets.QDialog):
                     why = "flatpak-spawn --host is not permitted"
             else:
                 try:
-                    launch_detached(["/bin/sh", script])
+                    launch_detached(["/bin/sh", str(script)])
                     started = True
                 except Exception as e:
                     why = str(e)
@@ -2145,9 +2248,9 @@ class MainDialog(QtWidgets.QDialog):
         if doc_paths:
             self.log("info", "Will reopen after restart: %s" % ", ".join(doc_paths))
 
-        backup_dir = self.config.backup_dir
-        script = os.path.join(backup_dir, "FCinit_restore.sh")
-        log_path = os.path.join(backup_dir, "FCinit_restore.log")
+        backup_dir = Path(self.config.backup_dir)
+        script = backup_dir / "FCinit_restore.sh"
+        log_path = backup_dir / "FCinit_restore.log"
 
         if env.is_macos:
             bundle = macos_app_bundle()
@@ -2156,7 +2259,7 @@ class MainDialog(QtWidgets.QDialog):
             else:
                 relaunch = ["open", "-a", "FreeCAD"]
             wait_mode = ("pid", os.getpid())
-            runner = ["/bin/sh", script]
+            runner = ["/bin/sh", str(script)]
         elif env.install_type == "Flatpak":
             # Everything inside the sandbox dies with FreeCAD, so the helper must run
             # on the host. It waits for the app, restores and runs "flatpak run".
@@ -2166,7 +2269,7 @@ class MainDialog(QtWidgets.QDialog):
         else:
             relaunch = linux_relaunch_command(env)
             wait_mode = ("pid", os.getpid())
-            runner = ["/bin/sh", script]
+            runner = ["/bin/sh", str(script)]
 
         if not relaunch:
             self.log("warn", "Could not determine how to restart FreeCAD - start it manually "
@@ -2191,7 +2294,7 @@ class MainDialog(QtWidgets.QDialog):
                     "FreeCAD):\n    sh %s\n\n"
                     "2) Or allow host access once and try Restore again:\n"
                     "    flatpak override --user --talk-name=org.freedesktop.Flatpak %s"
-                    % (msg, shlex.quote(script), appid))
+                    % (msg, shlex.quote(str(script)), appid))
                 return
             self.log("info", "Restore helper started on the host (waits for FreeCAD to exit).")
             QtWidgets.QMessageBox.information(
@@ -2223,9 +2326,9 @@ class MainDialog(QtWidgets.QDialog):
         doc_paths = collect_open_documents()
         self._write_reopen_file(doc_paths)
 
-        backup_dir = self.config.backup_dir
-        bat = os.path.join(backup_dir, "FCinit_restore.bat")
-        log_path = os.path.join(backup_dir, "FCinit_restore.log")
+        backup_dir = Path(self.config.backup_dir)
+        bat = backup_dir / "FCinit_restore.bat"
+        log_path = backup_dir / "FCinit_restore.log"
         exe = find_windows_freecad_exe()
         if exe:
             self.log("info", "FreeCAD executable: %s" % exe)
@@ -2255,7 +2358,7 @@ class MainDialog(QtWidgets.QDialog):
         # Re-apply after FreeCAD exits so that user.cfg written on exit does not win
         helper_ok = True
         try:
-            launch_detached([os.environ.get("ComSpec") or "cmd.exe", "/c", bat])
+            launch_detached([os.environ.get("ComSpec") or "cmd.exe", "/c", str(bat)])
             self.log("info", "Helper started: settings will be re-applied when FreeCAD exits"
                              "%s." % (" and FreeCAD restarted" if exe else ""))
         except Exception as e:
@@ -2283,14 +2386,13 @@ class MainDialog(QtWidgets.QDialog):
 
 def cleanup_reopen_file(config):
     """Remove a reopen file left from the previous restore (housekeeping)."""
-    path = os.path.join(config.backup_dir, REOPEN_FILE_NAME)
-    if os.path.isfile(path):
+    path = Path(config.backup_dir) / REOPEN_FILE_NAME
+    if path.is_file():
         try:
-            with open(path, "r", encoding="utf-8") as fh:
-                docs = json.load(fh).get("documents", [])
+            docs = json.loads(path.read_text(encoding="utf-8")).get("documents", [])
             if docs:
                 console_msg("Documents from previous restore: %s" % ", ".join(docs))
-            os.remove(path)
+            path.unlink()
         except Exception:
             pass
 
