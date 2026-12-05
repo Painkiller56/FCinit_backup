@@ -8,7 +8,6 @@ __License__ = "MIT"
 __Requires__ = "FreeCAD >= 1.1"
 __Web__ = "https://github.com/Painkiller56/FCinit"
 __Icon__ = "FCinit.png"
-__Files__ = "FCinit.png"
 __Status__ = "Stable"
 
 import datetime
