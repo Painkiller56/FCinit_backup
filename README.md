@@ -12,7 +12,7 @@ folder paths stored in your settings.
 > **Status:** Version 3.0 has passed automated tests of the backup and restore
 > engine on Linux with a simulated FreeCAD, including restoring Windows backups
 > and backups made by version 2.x. The user interface and the restart on a real
-> FreeCAD have not been tested with this version yet. macOS has **not** been
+> FreeCAD 26.3 have been tested with this version on linux and windows. macOS has **not** been
 > tested on a real system. Before your first restore, make a manual backup.
 
 ## What's new in 3.0
