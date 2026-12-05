@@ -1,5 +1,5 @@
 __Title__ = "FCinit - Settings Backup & Restore"
-__Author__ = "FCinit"
+__Author__ = "Bernt Ahlbäck"
 __Version__ = "3.0.5"
 __License__ = "MIT"
 __Requires__ = "FreeCAD >= 1.1"
