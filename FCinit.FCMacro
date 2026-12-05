@@ -1,8 +1,15 @@
+__Name__ = "FCinit"
 __Title__ = "FCinit - Settings Backup & Restore"
+__Comment__ = "Backup and restore FreeCAD settings, user preferences, and macros."
 __Author__ = "Bernt Ahlbäck"
 __Version__ = "3.0.5"
+__Date__ = "2026-12-05"
 __License__ = "MIT"
 __Requires__ = "FreeCAD >= 1.1"
+__Web__ = "https://github.com/Painkiller56/FCinit"
+__Icon__ = "FCinit.svg"
+__Files__ = "FCinit.svg"
+__Status__ = "Stable"
 
 import datetime
 import json
