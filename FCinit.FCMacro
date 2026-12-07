@@ -1,14 +1,8 @@
-__Name__ = "FCinit"
 __Title__ = "FCinit - Settings Backup & Restore"
-__Comment__ = "Backup and restore FreeCAD settings, user preferences, and macros."
-__Author__ = "Bernt Ahlbäck"
-__Version__ = "3.0.5"
-__Date__ = "2026-12-05"
+__Author__ = "FCinit"
+__Version__ = "3.0.6"
 __License__ = "MIT"
 __Requires__ = "FreeCAD >= 1.1"
-__Web__ = "https://github.com/Painkiller56/FCinit"
-__Icon__ = "FCinit.png"
-__Status__ = "Stable"
 
 import datetime
 import json
@@ -56,8 +50,10 @@ APP_NAME = "FCinit"
 CONFIG_FILE_NAME = "FCinit_config.json"
 REOPEN_FILE_NAME = "FCinit_reopen.json"          # written by v2.x, still excluded
 REOPEN_HOOK_NAME = "FCinit_reopen_once"
-BACKUP_PREFIX = "FCinit_backup_"
-BACKUP_PATTERN = re.compile(r"^FCinit_backup_(\d{8})_(\d{6})\.zip$")
+BACKUP_PREFIX = "FCinit_"
+# New names (FCinit_YYYYMMDD_HHMMSS.zip) and the names used by 2.x/3.0
+# (FCinit_backup_... and the automatic FCinit_pre_restore_... backups)
+BACKUP_PATTERN = re.compile(r"^FCinit_(?:backup_|pre_restore_)?(\d{8})_(\d{6})\.zip$")
 INVALID_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 MANIFEST_NAME = "FCinit_manifest.json"
 STAGING_PREFIX = ".FCinit_restore_staging_"
