@@ -1,6 +1,6 @@
 # FCinit – FreeCAD Settings Backup & Restore
 
-**Macro:** `FCinit_backup.FCMacro` · **Version:** 3.0.5 · **Requires:** FreeCAD 1.1 or later
+**Macro:** `FCinit.FCMacro` · **Version:** 3.0.6 · **Requires:** FreeCAD 1.1 or later
 
 FCinit is a single-file FreeCAD macro that backs up and restores your FreeCAD
 settings, add-ons and macros as zip files. A backup can be restored on any
@@ -12,7 +12,7 @@ folder paths stored in your settings.
 > **Status:** Version 3.0 has passed automated tests of the backup and restore
 > engine on Linux with a simulated FreeCAD, including restoring Windows backups
 > and backups made by version 2.x. The user interface and the restart on a real
-> FreeCAD 26.3 have been tested with this version on linux and windows. macOS has **not** been
+> FreeCAD have not been tested with this version yet. macOS has **not** been
 > tested on a real system. Before your first restore, make a manual backup.
 
 ## What's new in 3.0
@@ -48,14 +48,19 @@ folder paths stored in your settings.
 
 ## 1. Installation
 
-1. Copy `FCinit_backup.FCMacro` into your FreeCAD user macro folder. You can find
+1. Copy `FCinit.FCMacro` into your FreeCAD user macro folder. You can find
    the path in FreeCAD under **Macro → Macros…** ("User macros location").
-2. In FreeCAD, open **Macro → Macros…**, select `FCinit_backup.FCMacro` and click
+2. In FreeCAD, open **Macro → Macros…**, select `FCinit.FCMacro` and click
    **Execute**.
-3. Check that the status window shows `FCinit macro version 3.0.5`. If it shows
+3. Check that the status window shows `FCinit macro version 3.0.6`. If it shows
    an older version, FreeCAD is still running an old copy.
 
 Optional: add the macro to a toolbar via **Tools → Customize → Macros**.
+
+**Upgrading from an earlier version:** the macro file used to be called
+`FCinit_backup.FCMacro`. Delete that file from the macro folder so that the old
+version is not run by mistake. If you had it on a toolbar, remove that entry and
+add `FCinit.FCMacro` instead. Your backups and settings are kept.
 
 ## 2. First run
 
@@ -113,7 +118,9 @@ The window remembers its size and position.
 1. Click **Backup** and confirm.
 2. If a project is open, the macro offers to save it (*Save* / *Don't save* /
    *Cancel*).
-3. Enter a file name. The default is `FCinit_backup_YYYYMMDD_HHMMSS.zip`.
+3. Enter a file name. The default is `FCinit_YYYYMMDD_HHMMSS.zip`. Backups
+   named `FCinit_backup_...` or `FCinit_pre_restore_...` by earlier versions are
+   still recognised, and their date is read from the name.
 4. Optionally enter a **description**, for example "Before installing Assembly4".
 5. The result appears in the status window, and the window stays open.
 
@@ -226,6 +233,9 @@ status window.
 
 ## Changelog
 
+- **3.0.6** – Macro file renamed to `FCinit.FCMacro`. New backups are named
+  `FCinit_YYYYMMDD_HHMMSS.zip`; the older `FCinit_backup_...` and
+  `FCinit_pre_restore_...` names are still recognised.
 - **3.0.5** – Windows: locked add-on libraries are renamed aside and replaced
   during the restore, so the slow copy after FreeCAD has exited is normally not
   needed. FreeCAD's own start (about 10 s) is now most of the restart time.
